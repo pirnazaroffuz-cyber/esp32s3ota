@@ -30,7 +30,7 @@ void handleRoot() {
     "<title>ESP32-S3 OTA</title>"
     "<style>body{font-family:sans-serif;max-width:420px;margin:30px auto;padding:0 12px}"
     "button{padding:10px 18px;font-size:16px}</style></head><body>"
-    "<h2>ESP32-S3</h2>"
+    "<h2>pirnazar</h2>"
     "<p>Версия прошивки: <b>" + version() + "</b></p>"
     "<p>IP: " + WiFi.localIP().toString() + "</p>"
     "<form method='POST' action='/update' enctype='multipart/form-data'>"
