@@ -1,0 +1,47 @@
+name: Build firmware
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install tools
+        run: pip install platformio esptool==4.8.1
+
+      - name: Build
+        env:
+          FW_VERSION: ${{ github.run_number }}
+        run: pio run -e esp32s3
+
+      - name: Prepare files
+        run: |
+          B=.pio/build/esp32s3
+          esptool.py --chip esp32s3 merge_bin -o full-flash.bin \
+            --flash_mode keep --flash_size keep \
+            0x0 $B/bootloader.bin \
+            0x8000 $B/partitions.bin \
+            0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
+            0x10000 $B/firmware.bin
+          cp $B/firmware.bin ota-update.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.run_number }}
+          path: |
+            full-flash.bin
+            ota-update.bin
