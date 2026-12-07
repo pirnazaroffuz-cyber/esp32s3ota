@@ -47,6 +47,13 @@ bool guardOn = false;          // /guard - soobshchat v Telegram, kogda kto-to p
 unsigned long lastDist = 0, lastAlert = 0;
 void beep(int ms);
 
+// --- Kartinki 8x8: serdechko i smaylik (pokazyvayutsya, kogda podnosish ruku) ---
+const uint8_t IMG_HEART[8]  = {0x00,0x66,0xFF,0xFF,0xFF,0x7E,0x3C,0x18};
+const uint8_t IMG_HEART2[8] = {0x00,0x00,0x24,0x7E,0x7E,0x3C,0x18,0x00};
+const uint8_t IMG_SMILE[8]  = {0x3C,0x42,0xA5,0x81,0xA5,0x99,0x42,0x3C};
+unsigned long faceStart = 0;
+bool faceOn = false;
+
 WebServer server(80);
 
 // --- Datchiki (domashnyaya stanciya) ---
@@ -174,12 +181,15 @@ void pollTelegram() {
     }
     if (chat != tgChat) { tgSend(chat, "Этот бот уже привязан к другому владельцу."); continue; }
     if (text == "/start" || text == "/help")
-      tgSend(chat, "Привет! Я твоя домашняя станция.\n/temp — температура и влажность\nЛюбой другой текст — покажу на бегущей строке (10 минут).\n/clear — убрать текст со строки\n/guard — вкл/выкл охрану\n/beep — пикнуть");
+      tgSend(chat, "Привет! Я твоя домашняя станция.\n/temp — температура и влажность\nЛюбой другой текст — покажу на бегущей строке (10 минут).\n/clear — убрать текст со строки\n/guard — вкл/выкл охрану\n/beep — пикнуть\n/love — сердечко и смайлик");
     else if (text == "/temp")
       tgSend(chat, readingsText());
     else if (text == "/guard") {
       guardOn = !guardOn;
       tgSend(chat, guardOn ? "Охрана включена: напишу, если кто-то подойдёт." : "Охрана выключена.");
+    } else if (text == "/love") {
+      faceOn = true; faceStart = millis();
+      tgSend(chat, "❤️ Показываю сердечко и смайлик!");
     } else if (text == "/beep") {
       beep(300);
       tgSend(chat, "Пикнула!");
@@ -250,15 +260,46 @@ void readDistance() {
   if (near && !wasNear && millis() - lastAlert > 10000) {
     lastAlert = millis();
     beep(150);
-    matrix.displayReset();
-    matrix.displayText("Privet!", PA_CENTER, 60, 1500, PA_SCROLL_LEFT, PA_SCROLL_LEFT);
+    faceOn = true;
+    faceStart = millis();
     if (guardOn && tgChat.length())
       tgSend(tgChat, "🚶 Кто-то подошёл к станции (" + String((int)distCm) + " см)");
   }
   wasNear = near;
 }
 
+void drawImage(const uint8_t *img) {
+  MD_MAX72XX *mx = matrix.getGraphicObject();
+  mx->control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);
+  mx->clear();
+  for (uint8_t d = 0; d < MX_DEVS; d++)
+    for (uint8_t r = 0; r < 8; r++) mx->setRow(d, r, img[r]);
+  mx->control(MD_MAX72XX::UPDATE, MD_MAX72XX::ON);
+}
+
+// Serdechko bjotsya ~2.4 s, potom smaylik ~2.5 s, potom snova temperatura
+bool updateFace() {
+  if (!faceOn) return false;
+  static int lastFrame = -1;
+  unsigned long t = millis() - faceStart;
+  int frame;
+  if (t < 2400) frame = (t / 300) % 2;      // 0 = bolshoe, 1 = maloe serdce
+  else if (t < 4900) frame = 2;             // smaylik
+  else {
+    faceOn = false; lastFrame = -1;
+    matrix.displayClear();
+    matrix.displayReset();
+    return false;
+  }
+  if (frame != lastFrame) {
+    lastFrame = frame;
+    drawImage(frame == 0 ? IMG_HEART : frame == 1 ? IMG_HEART2 : IMG_SMILE);
+  }
+  return true;
+}
+
 void updateMatrix() {
+  if (updateFace()) return;
   if (!matrix.displayAnimate()) return;   // eshche krutitsya
   String t;
   if (mxMessage.length() && millis() < mxMsgUntil && !mxShowTemp) t = translit(mxMessage);
