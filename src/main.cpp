@@ -33,6 +33,20 @@ String mxMessage = "";          // tekst iz Telegram
 unsigned long mxMsgUntil = 0;   // do kakogo vremeni pokazyvat soobshchenie
 bool mxShowTemp = true;
 
+// --- Pishchalka i ultrazvuk HC-SR04 ---
+// Pishchalka: minus -> GND, S -> GPIO13
+// HC-SR04: VCC -> 5V (otdelnoe pitanie), GND -> GND, TRIG -> GPIO5,
+//          ECHO -> GPIO6 cherez delitel (1 kOm + 2 kOm), t.k. ECHO vydayot 5V
+#define BUZZER_PIN 13
+#define TRIG_PIN 5
+#define ECHO_PIN 6
+#define NEAR_CM 50
+float distCm = -1;
+bool wasNear = false;
+bool guardOn = false;          // /guard - soobshchat v Telegram, kogda kto-to podoshel
+unsigned long lastDist = 0, lastAlert = 0;
+void beep(int ms);
+
 WebServer server(80);
 
 // --- Datchiki (domashnyaya stanciya) ---
@@ -160,10 +174,16 @@ void pollTelegram() {
     }
     if (chat != tgChat) { tgSend(chat, "Этот бот уже привязан к другому владельцу."); continue; }
     if (text == "/start" || text == "/help")
-      tgSend(chat, "Привет! Я твоя домашняя станция.\n/temp — температура и влажность\nЛюбой другой текст — покажу на бегущей строке (10 минут).\n/clear — убрать текст со строки");
+      tgSend(chat, "Привет! Я твоя домашняя станция.\n/temp — температура и влажность\nЛюбой другой текст — покажу на бегущей строке (10 минут).\n/clear — убрать текст со строки\n/guard — вкл/выкл охрану\n/beep — пикнуть");
     else if (text == "/temp")
       tgSend(chat, readingsText());
-    else if (text == "/clear") {
+    else if (text == "/guard") {
+      guardOn = !guardOn;
+      tgSend(chat, guardOn ? "Охрана включена: напишу, если кто-то подойдёт." : "Охрана выключена.");
+    } else if (text == "/beep") {
+      beep(300);
+      tgSend(chat, "Пикнула!");
+    } else if (text == "/clear") {
       mxMessage = ""; mxMsgUntil = 0;
       tgSend(chat, "Строка снова показывает температуру.");
     } else if (text.length() && text[0] != '/') {
@@ -216,6 +236,28 @@ String translit(const String &in) {
   return out;
 }
 
+void beep(int ms) { tone(BUZZER_PIN, 2000, ms); }
+
+void readDistance() {
+  if (millis() - lastDist < 200) return;
+  lastDist = millis();
+  digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long us = pulseIn(ECHO_PIN, HIGH, 25000);
+  distCm = us ? us / 58.0 : -1;
+  bool near = distCm > 2 && distCm < NEAR_CM;
+  if (near && !wasNear && millis() - lastAlert > 10000) {
+    lastAlert = millis();
+    beep(150);
+    matrix.displayReset();
+    matrix.displayText("Privet!", PA_CENTER, 60, 1500, PA_SCROLL_LEFT, PA_SCROLL_LEFT);
+    if (guardOn && tgChat.length())
+      tgSend(tgChat, "🚶 Кто-то подошёл к станции (" + String((int)distCm) + " см)");
+  }
+  wasNear = near;
+}
+
 void updateMatrix() {
   if (!matrix.displayAnimate()) return;   // eshche krutitsya
   String t;
@@ -262,6 +304,7 @@ void handleRoot() {
     "PM2.5: <b>" + num(pm25) + "</b> мкг/м³<br>"
     "PM10: <b>" + num(pm10) + "</b> мкг/м³<br>"
     "Воздух: <b>" + airQuality() + "</b></p>"
+    "<p>Расстояние: <b>" + (distCm < 0 ? String("--") : String(distCm, 0)) + " см</b></p>"
     "<p><a href='/'>Обновить</a></p><hr>"
     "<h3>Telegram-бот</h3>"
     "<p>" + String(tgToken.length() ? (tgChat.length() ? "Подключён ✅" : "Токен сохранён, напиши боту /start") : "Не настроен") + "</p>"
@@ -306,6 +349,10 @@ void setup() {
   Serial.println("\nESP32-S3 OTA, version " + version());
 
   dht.begin();
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  beep(100);
   matrix.begin();
   matrix.setIntensity(2);   // nizkaya yarkost: pitanie ot 3.3V
   matrix.displayClear();
@@ -338,6 +385,7 @@ void loop() {
   readDht();
   readPms();
   pollTelegram();
+  readDistance();
   updateMatrix();
   static unsigned long lastLog = 0;
   if (millis() - lastLog > 10000) {
