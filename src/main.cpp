@@ -12,6 +12,10 @@
 #include <Update.h>
 #include <WiFiManager.h>
 #include <DHT.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
 
 WebServer server(80);
 
@@ -72,6 +76,93 @@ String airQuality() {
 String num(float v, int d) { return isnan(v) ? String("--") : String(v, d); }
 String num(int v) { return v < 0 ? String("--") : String(v); }
 
+
+// --- Telegram-bot: pokazaniya iz lyubogo mesta ---
+// Token vvoditsya na stranice platy (ne hranitsya na GitHub).
+// Pervyy, kto napishet botu, stanovitsya vladelcem (chat sohranyaetsya).
+Preferences prefs;
+String tgToken, tgChat;
+long tgOffset = 0;
+unsigned long lastTg = 0;
+
+String urlEncode(const String &s) {
+  String o; char b[4];
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.') o += c;
+    else { snprintf(b, sizeof(b), "%%%02X", (uint8_t)c); o += b; }
+  }
+  return o;
+}
+
+String tgCall(const String &method, const String &query) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(5000);
+  String url = "https://api.telegram.org/bot" + tgToken + "/" + method + "?" + query;
+  if (!http.begin(client, url)) return "";
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : "";
+  http.end();
+  return body;
+}
+
+String num(float v, int d);
+String num(int v);
+String airQuality();
+
+String readingsText() {
+  String t = "🏠 Дома сейчас\n";
+  t += "🌡 Температура: " + num(tempC, 1) + " °C\n";
+  t += "💧 Влажность: " + num(hum, 0) + " %";
+  if (pm25 >= 0) t += "\n🌫 PM2.5: " + num(pm25) + " мкг/м³ (" + airQuality() + ")";
+  return t;
+}
+
+void tgSend(const String &chat, const String &text) {
+  tgCall("sendMessage", "chat_id=" + chat + "&text=" + urlEncode(text));
+}
+
+void pollTelegram() {
+  if (tgToken.length() < 20 || WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastTg < 3000) return;
+  lastTg = millis();
+  String body = tgCall("getUpdates", "timeout=0&limit=5&offset=" + String(tgOffset));
+  if (body.isEmpty()) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;
+  for (JsonObject u : doc["result"].as<JsonArray>()) {
+    tgOffset = u["update_id"].as<long>() + 1;
+    JsonObject m = u["message"];
+    if (m.isNull()) continue;
+    String chat = String(m["chat"]["id"].as<long long>());
+    String text = m["text"] | "";
+    if (tgChat.isEmpty()) {
+      tgChat = chat;
+      prefs.putString("chat", tgChat);
+    }
+    if (chat != tgChat) { tgSend(chat, "Этот бот уже привязан к другому владельцу."); continue; }
+    if (text == "/start" || text == "/help")
+      tgSend(chat, "Привет! Я твоя домашняя станция.\nНапиши /temp — пришлю температуру и влажность.");
+    else
+      tgSend(chat, readingsText());
+  }
+}
+
+void handleTg() {
+  if (server.hasArg("token")) {
+    tgToken = server.arg("token");
+    tgToken.trim();
+    tgChat = "";
+    tgOffset = 0;
+    prefs.putString("token", tgToken);
+    prefs.putString("chat", "");
+  }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
 void handleData() {
   String j = "{\"temp\":" + (isnan(tempC) ? String("null") : String(tempC, 1)) +
              ",\"hum\":" + (isnan(hum) ? String("null") : String(hum, 0)) +
@@ -94,7 +185,7 @@ void handleRoot() {
   String html =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<meta http-equiv='refresh' content='10'>"
+    "<script>setInterval(function(){var b=false;document.querySelectorAll('input').forEach(function(i){if(i.value)b=true});if(!b)location.reload()},10000)</script>"
     "<title>ESP32-S3 OTA</title>"
     "<style>body{font-family:sans-serif;max-width:420px;margin:30px auto;padding:0 12px}"
     "button{padding:10px 18px;font-size:16px}</style></head><body>"
@@ -109,6 +200,11 @@ void handleRoot() {
     "PM10: <b>" + num(pm10) + "</b> мкг/м³<br>"
     "Воздух: <b>" + airQuality() + "</b></p>"
     "<p><a href='/'>Обновить</a></p><hr>"
+    "<h3>Telegram-бот</h3>"
+    "<p>" + String(tgToken.length() ? (tgChat.length() ? "Подключён ✅" : "Токен сохранён, напиши боту /start") : "Не настроен") + "</p>"
+    "<form method='POST' action='/tg'>"
+    "<input name='token' placeholder='Токен от BotFather' style='width:100%;padding:8px'><br><br>"
+    "<button type='submit'>Сохранить токен</button></form><hr>"
     "<form method='POST' action='/update' enctype='multipart/form-data'>"
     "<p>Файл <b>ota-update.bin</b>:</p>"
     "<input type='file' name='firmware' accept='.bin'><br><br>"
@@ -147,6 +243,9 @@ void setup() {
   Serial.println("\nESP32-S3 OTA, version " + version());
 
   dht.begin();
+  prefs.begin("station", false);
+  tgToken = prefs.getString("token", "");
+  tgChat = prefs.getString("chat", "");
   pmsSerial.begin(9600, SERIAL_8N1, PMS_RX_PIN, -1);
 
   WiFiManager wm;
@@ -162,6 +261,7 @@ void setup() {
 
   server.on("/", handleRoot);
   server.on("/data", handleData);
+  server.on("/tg", HTTP_POST, handleTg);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   server.begin();
 }
@@ -170,6 +270,7 @@ void loop() {
   server.handleClient();
   readDht();
   readPms();
+  pollTelegram();
   static unsigned long lastLog = 0;
   if (millis() - lastLog > 10000) {
     lastLog = millis();
