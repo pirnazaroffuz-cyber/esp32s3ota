@@ -16,6 +16,22 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
+#include <MD_Parola.h>
+#include <MD_MAX72xx.h>
+
+// --- Begushchaya stroka MAX7219 ---
+// VCC -> 3V3, GND -> GND, DIN -> GPIO11, CS -> GPIO10, CLK -> GPIO12
+// Esli bukvy zerkalnye ili perevernutye, pomenyat FC16_HW na GENERIC_HW
+#define MX_HW   MD_MAX72XX::FC16_HW
+#define MX_DEVS 4
+#define MX_DIN  11
+#define MX_CLK  12
+#define MX_CS   10
+MD_Parola matrix(MX_HW, MX_DIN, MX_CLK, MX_CS, MX_DEVS);
+char mxBuf[200];
+String mxMessage = "";          // tekst iz Telegram
+unsigned long mxMsgUntil = 0;   // do kakogo vremeni pokazyvat soobshchenie
+bool mxShowTemp = true;
 
 WebServer server(80);
 
@@ -144,8 +160,16 @@ void pollTelegram() {
     }
     if (chat != tgChat) { tgSend(chat, "Этот бот уже привязан к другому владельцу."); continue; }
     if (text == "/start" || text == "/help")
-      tgSend(chat, "Привет! Я твоя домашняя станция.\nНапиши /temp — пришлю температуру и влажность.");
-    else
+      tgSend(chat, "Привет! Я твоя домашняя станция.\n/temp — температура и влажность\nЛюбой другой текст — покажу на бегущей строке (10 минут).\n/clear — убрать текст со строки");
+    else if (text == "/temp")
+      tgSend(chat, readingsText());
+    else if (text == "/clear") {
+      mxMessage = ""; mxMsgUntil = 0;
+      tgSend(chat, "Строка снова показывает температуру.");
+    } else if (text.length() && text[0] != '/') {
+      mxMessage = text; mxMsgUntil = millis() + 600000UL;
+      tgSend(chat, "Показываю на бегущей строке: " + text);
+    } else
       tgSend(chat, readingsText());
   }
 }
@@ -161,6 +185,45 @@ void handleTg() {
   }
   server.sendHeader("Location", "/");
   server.send(303);
+}
+
+// Matrica umeet tolko latinicu: russkie bukvy perevodim v translit
+String translit(const String &in) {
+  static const char *ru[] = {"а","б","в","г","д","е","ё","ж","з","и","й","к","л","м","н","о","п","р","с","т","у","ф","х","ц","ч","ш","щ","ъ","ы","ь","э","ю","я"};
+  static const char *la[] = {"a","b","v","g","d","e","yo","zh","z","i","y","k","l","m","n","o","p","r","s","t","u","f","h","ts","ch","sh","sch","","y","","e","yu","ya"};
+  String s = in, out;
+  for (size_t i = 0; i < s.length();) {
+    uint8_t c = s[i];
+    if (c < 0x80) { out += (char)c; i++; continue; }
+    int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : 2;
+    String ch = s.substring(i, i + len);
+    bool upper = false; String r = "?";
+    for (int k = 0; k < 33; k++) {
+      if (ch == ru[k]) { r = la[k]; break; }
+    }
+    if (r == "?") {
+      // zaglavnye: А..Я = D0 90..D0 AF, Ё = D0 81
+      if (len == 2 && (uint8_t)s[i] == 0xD0 && (uint8_t)s[i+1] >= 0x90 && (uint8_t)s[i+1] <= 0xAF) {
+        uint8_t idx = (uint8_t)s[i+1] - 0x90;            // 0..31 bez Ё
+        static const int map[] = {0,1,2,3,4,5,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32};
+        r = la[map[idx]]; upper = true;
+      } else if (len == 2 && (uint8_t)s[i] == 0xD0 && (uint8_t)s[i+1] == 0x81) { r = "yo"; upper = true; }
+    }
+    if (upper && r.length()) r[0] = toupper(r[0]);
+    if (r != "?") out += r;      // emodzi i prochee propuskaem
+    i += len;
+  }
+  return out;
+}
+
+void updateMatrix() {
+  if (!matrix.displayAnimate()) return;   // eshche krutitsya
+  String t;
+  if (mxMessage.length() && millis() < mxMsgUntil && !mxShowTemp) t = translit(mxMessage);
+  else t = "T " + num(tempC, 1) + "C  H " + num(hum, 0) + "%";
+  if (mxMessage.length() && millis() < mxMsgUntil) mxShowTemp = !mxShowTemp; else mxShowTemp = true;
+  t.toCharArray(mxBuf, sizeof(mxBuf));
+  matrix.displayText(mxBuf, PA_LEFT, 60, 0, PA_SCROLL_LEFT, PA_SCROLL_LEFT);
 }
 
 void handleData() {
@@ -243,6 +306,10 @@ void setup() {
   Serial.println("\nESP32-S3 OTA, version " + version());
 
   dht.begin();
+  matrix.begin();
+  matrix.setIntensity(2);   // nizkaya yarkost: pitanie ot 3.3V
+  matrix.displayClear();
+  matrix.displayText("Hello", PA_LEFT, 60, 0, PA_SCROLL_LEFT, PA_SCROLL_LEFT);
   prefs.begin("station", false);
   tgToken = prefs.getString("token", "");
   tgChat = prefs.getString("chat", "");
@@ -271,6 +338,7 @@ void loop() {
   readDht();
   readPms();
   pollTelegram();
+  updateMatrix();
   static unsigned long lastLog = 0;
   if (millis() - lastLog > 10000) {
     lastLog = millis();
