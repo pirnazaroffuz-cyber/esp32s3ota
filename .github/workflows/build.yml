@@ -32,7 +32,7 @@ jobs:
         run: |
           B=.pio/build/esp32s3
           esptool.py --chip esp32s3 merge_bin -o full-flash.bin \
-            --flash_mode keep --flash_size keep \
+            --flash_mode dio --flash_freq 80m --flash_size 4MB \
             0x0 $B/bootloader.bin \
             0x8000 $B/partitions.bin \
             0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
